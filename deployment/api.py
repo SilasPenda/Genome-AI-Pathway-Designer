@@ -1,108 +1,70 @@
 import os
-import json
-import numpy as np
-from fastapi import FastAPI
-from fastapi.responses import JSONResponse
+from fastapi import FastAPI, HTTPException
+import uvicorn
 from dotenv import load_dotenv
-
-# Must be set BEFORE importing Hugging Face modules
-os.environ["TOKENIZERS_PARALLELISM"] = "false"
-
-from langchain_community.embeddings import HuggingFaceEmbeddings
-from langchain_qdrant import QdrantVectorStore
-from langchain_classic.prompts import PromptTemplate
-from langchain_classic.chains import RetrievalQA
-
-from src.utils import db_client_connect, get_llm, redis_client_connect
-from deployment.schemas import Codebase
-from deployment.templates import code_generation_template
+from src.utils import neo4j_client_connect
+from deployment.schemas import PathwayRequest
 
 load_dotenv()
 
-app = FastAPI(
-    title="Codebase RAG API",
-    description="API for retrieving relevant code snippets and generating code based on user queries.",
-    version="1.0.0"
-)
+app = FastAPI(title="Genome AI Pathway API")
 
-# Global objects to avoid re-initialization per request
-redis = redis_client_connect()
-collection_name = os.getenv("CODEBASE_COLLECTION_NAME")
-embedding_model = None
-llm_model = None
-vector_store = None
 
-# --- Health check ---
-@app.get("/health")
-async def health():
-    return {"status": "ok"}
+class Neo4jHandler:
+    def __init__(self):
+        self.driver = neo4j_client_connect()
+        self.db_name = os.getenv("DATABASE_NAME")
 
-# --- Startup event: load models once ---
-@app.on_event("startup")
-async def startup_event():
-    global embedding_model, llm_model, vector_store
-    embedding_model = HuggingFaceEmbeddings(model_name="microsoft/codebert-base")
-    llm_model = get_llm()
-
-    # Initialize vector store once
-    vector_store = QdrantVectorStore.from_existing_collection(
-        embedding=embedding_model,
-        collection_name=collection_name,
-        url=os.getenv("QDRANT_URL"),
-        api_key=os.getenv("QDRANT_API_KEY")
-    )
-    print("Models and vector store loaded successfully!")
-
-# --- Utility functions ---
-def cosine_similarity(vec1, vec2):
-    return np.dot(vec1, vec2) / (np.linalg.norm(vec1) * np.linalg.norm(vec2))
-
-def find_similar_query_embedding(new_emb, session_id, threshold=0.88):
-    keys = redis.lrange(session_id, 0, -1)
-    for key_bytes in keys:
-        key_data = json.loads(key_bytes)
-        past_emb = key_data.get("embedding")
-        if past_emb:
-            similarity = cosine_similarity(np.array(new_emb), np.array(past_emb))
-            if similarity >= threshold:
-                return key_data["response"]
-    return None
-
-# --- Main endpoint ---
-@app.post("/code/check")
-async def codebase_check(info: Codebase):
-    try:
-        # Compute embedding
-        query_embedding = embedding_model.embed_query(info.query)
-
-        # Check Redis cache first
-        # existing_response = find_similar_query_embedding(query_embedding, info.session_id)
-        # if existing_response:
-        #     return JSONResponse(content=existing_response)
-
-        # Retriever
-        retriever = vector_store.as_retriever(
-            search_type="mmr",
-            search_kwargs={"k": info.top_k}
+    def get_pathway_data(self, start, end):
+        query = """
+        MATCH p = shortestPath(
+            (start:Compound {name: $start})-[:SUBSTRATE_OF|HAS_PRODUCT*..15]-(end:Compound {name: $end})
         )
+        RETURN p
+        """
 
-        prompt = PromptTemplate(template=code_generation_template, input_variables=["question", "context"])
+        # query = """
+        # MATCH (start:Compound {name: "beta-Carotene"}), (end:Compound {name: "Astaxanthin"})
+        # MATCH p = shortestPath((start)-[:SUBSTRATE_OF|HAS_PRODUCT*..15]-(end))
+        # WHERE ALL(n IN nodes(p) WHERE NOT n.name IN ['H2O', 'CO2', 'O2', 'H+', 'ATP'])
+        # RETURN p
+        # """
 
-        qa_chain = RetrievalQA.from_chain_type(
-            llm=llm_model,
-            chain_type="stuff",
-            retriever=retriever,
-            chain_type_kwargs={"prompt": prompt}
+        result = self.driver.execute_query(
+            query,
+            start=start,
+            end=end,
+            database_=self.db_name
         )
+        
+        # EagerResult stores records in a list called .records
+        if not result.records:
+            return None
+        
+        # Get the first record from the list
+        record = result.records[0]
+        path = record['p']
+        
+        # Serialize the path
+        nodes = [
+            {"id": str(n.id), "labels": list(n.labels), "properties": dict(n)} 
+            for n in path.nodes
+        ]
+        edges = [
+            {"start": str(r.start_node.id), "end": str(r.end_node.id), "type": r.type} 
+            for r in path.relationships
+        ]
+        
+        return {"nodes": nodes, "edges": edges}
 
-        result = qa_chain.invoke({"query": info.query})
+@app.post("/query-pathway")
+async def query_pathway(req: PathwayRequest):
+    handler = Neo4jHandler()
+    data = handler.get_pathway_data(req.start, req.end)
+    if not data:
+        raise HTTPException(status_code=404, detail="Pathway not found")
+    return data
 
-        # # Cache in Redis
-        # entry = {"query": info.query, "embedding": query_embedding, "response": result}
-        # redis.rpush(info.session_id, json.dumps(entry))
-        # redis.expire(info.session_id, info.ttl)
 
-        return JSONResponse(content=result)
-
-    except Exception as e:
-        return JSONResponse(content={"error": str(e)}, status_code=500)
+if __name__ == "__main__":
+    uvicorn.run(app, host="0.0.0.0", port=8000)
